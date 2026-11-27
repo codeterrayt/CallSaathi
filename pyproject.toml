@@ -1,0 +1,6 @@
+[project]
+name = "callsaathi"
+version = "0.1.0"
+description = "A voice-first calling workspace for small searches"
+requires-python = ">=3.11"
+dependencies = ["fastapi", "httpx", "sarvamai", "uvicorn[standard]"]
