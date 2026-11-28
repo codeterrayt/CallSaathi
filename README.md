@@ -2,6 +2,8 @@
 
 CallSaathi is a voice-first prototype for checking medicine availability and local service quotes in India. Speak your request with Wispr Flow and answer any follow-up questions. CallSaathi finds listings, asks before dialing, and shows call progress, transcripts, and confirmed results. A pharmacy search can also deliver the result by phone.
 
+[**Watch the Round 2 demo on YouTube**](https://youtu.be/eII0fnSfVoU) to hear the pharmacy call, the callback, and the AC repair call.
+
 ## Round 2 quick start
 
 Install Docker with the Compose plugin, clone the repository, and run this command from the repository root.
