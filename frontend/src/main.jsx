@@ -4,7 +4,7 @@ import { ArrowCounterClockwise, CircleNotch, ClockCounterClockwise, MagnifyingGl
 import '@fontsource-variable/manrope'
 import '@fontsource-variable/space-grotesk'
 import { api, assistantTurn, businessLookup, useJobStream } from './api.js'
-import { CallMonitor, CallTranscripts, hasTranscriptCard, monitoredCall } from './monitor.jsx'
+import { CallMonitor, CallTranscripts, contactNumberLabel, hasTranscriptCard, monitoredCall } from './monitor.jsx'
 import { archiveConversation, History, rememberJob, savedConversation } from './history.jsx'
 import { ModeHero } from './mode-hero.jsx'
 import { replaySearch } from './replay.js'
@@ -28,6 +28,20 @@ const GENERAL_SAMPLE = {
     { name: 'Balloon House', phone: '+12025550102' },
     { name: 'Celebration Co.', phone: '+12025550103' },
   ],
+}
+
+function sampleConversation(kind, count) {
+  const request = kind === 'general'
+    ? ['I need birthday balloon decorations in Pune.', 'What’s your budget and when do you need the setup?', 'Up to ₹10,000 for 20 guests this Saturday.']
+    : ['Can you find Dolo 650 mg tablets in Mumbai?', 'How many tablets do you need?', 'Five, please.']
+  return [
+    { role: 'user', text: request[0] },
+    { role: 'assistant', text: request[1] },
+    { role: 'user', text: request[2] },
+    { role: 'assistant', text: `I found ${count} numbers. Shall I check them?` },
+    { role: 'user', text: 'Yes, go ahead.' },
+    { role: 'assistant', text: 'I’ll check now.', phase: 'calls' },
+  ]
 }
 
 function SearchProgress({ lookup, language }) {
@@ -275,11 +289,19 @@ function App() {
   }, [restored, details, kind, answering, turns, draft, plan, job?.id, panelOpen, transcriptOpen, selectedCallId, busy])
 
   useEffect(() => {
-    if (archiveJob || job?.status !== 'completed' || busy || !intakeReady || lastAnnounced.current === job.id) return
+    if (archiveJob || job?.status !== 'completed' || busy || lastAnnounced.current === job.id) return
+    if (job.mode !== 'demo' && !intakeReady) return
     lastAnnounced.current = job.id
     if (queuedRetry.current === job.id) {
       queuedRetry.current = null
       void finishQueuedRetry(job)
+    } else if (!job.stop_requested && job.mode === 'demo') {
+      const offer = job.winner
+      const price = offer && new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 2 }).format(offer.price)
+      const result = !offer ? 'The calls ended without a complete quote.'
+        : job.kind === 'general' ? `${offer.name} offered the best quote at ${price}.`
+          : `${offer.name} confirmed ${offer.quantity} tablets for ${price}, ready in ${offer.pickup_minutes} minutes.`
+      say(result, 'en-IN', 'results')
     } else if (!job.stop_requested) {
       void announce('results', {}, job.kind, job.id)
     }
@@ -391,9 +413,9 @@ function App() {
     const conversation = turnsRef.current.slice(0, SAVED_CHAT_LIMIT)
     const snapshot = await api('/jobs', { method: 'POST', body: JSON.stringify({ ...payload, conversation }) })
     showJob(snapshot)
-    await announce(payload.mode === 'demo' ? 'sample_loaded' : 'calls_started', {
-      demo: payload.mode === 'demo', count: payload.contacts.length, subject: payload.name,
-    }, payload.kind)
+    if (payload.mode === 'live') {
+      await announce('calls_started', { count: payload.contacts.length, subject: payload.name }, payload.kind)
+    }
   }
 
   function showJob(snapshot) {
@@ -637,13 +659,14 @@ function App() {
     reset()
     replyLanguage.current = spokenLanguage
     if (kind === 'general' && !savedCall) {
+      replaceTurns(sampleConversation('general', GENERAL_SAMPLE.contacts.length))
       await start({ ...GENERAL_SAMPLE, language })
       return
     }
     const replay = await api('/demo/replays/sai-medical?language=' + encodeURIComponent(language), { method: 'POST' })
     setKind('pharmacy')
+    replaceTurns(sampleConversation('pharmacy', replay.calls.length))
     showJob(replay)
-    await announce('sample_loaded', { demo: true }, 'pharmacy')
   }
 
   async function clickSample() {
@@ -992,7 +1015,7 @@ function App() {
       {displayedContacts.length > 0 && <ul className="found-pharmacies" aria-label={displayedKind === 'general' ? 'Business phone numbers' : 'Pharmacy phone numbers'}>
         {displayedContacts.map((item) => <li key={item.phone}>
           <span className="location-icon"><Storefront size={18} /></span>
-          <span><strong>{item.name}</strong><span>{(archiveJob || job)?.replay ? 'Recorded call' : item.phone}</span></span>
+          <span><strong>{item.name}</strong><span>{contactNumberLabel(item, archiveJob || job)}</span></span>
           {item.source_url && <a href={item.source_url} target="_blank" rel="noreferrer" aria-label={`Source for ${item.name}`}>Source</a>}
         </li>)}
       </ul>}

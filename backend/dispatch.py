@@ -195,10 +195,17 @@ class Dispatcher:
                 await asyncio.sleep(0.65 + index * 0.7)
                 state = self.store.get(job_id)
                 call, _ = get_call(state, call_id)
+                if call["status"] in TerminalCallStatuses:
+                    return
             minutes, price = ((25, 125), (12, 158), (5, 60))[index]
             strength = request.strength if index < 2 else demo_other_strength(request.strength)
             exact = index < 2
             replay = REPLAYS.get(state.get("replay_id"))
+            if replay and index > 0:
+                call["status"] = "no_answer"
+                call["summary"] = "No answer."
+                self.store.save(state)
+                return
             if replay:
                 price, minutes = replay.total_rupees, replay.pickup_minutes
                 turns = replay.turns

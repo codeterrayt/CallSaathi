@@ -337,7 +337,10 @@ async def start_replay(replay_id: str, request: Request, language: Literal["en-I
         brief=f"Replay the {replay.name} stock check.",
         name=replay.product, strength=replay.strength, form=replay.form, quantity=replay.quantity,
         locality=replay.locality, callback_phone="+12025550104", language=language, ranking="price", mode="demo",
-        contacts=[ContactInput(name=replay.name, phone="+12025550101")],
+        contacts=[
+            ContactInput(name=name, phone=f"+1202555010{index}")
+            for index, name in enumerate((replay.name, "Sample Chemist", "Sample Medical Store"), start=1)
+        ],
     )
     state = request.app.state.store.create_job(job, replay_id=replay_id)
     request.app.state.dispatcher.schedule(state["id"])

@@ -307,7 +307,12 @@ function Results({ job, audioCommand, onPlayback }) {
 }
 
 export function hasTranscriptCard(call) {
-  return call.status !== 'timed_out' && !call.transcript_hidden
+  return call.status !== 'timed_out' && !call.transcript_hidden &&
+    (call.status !== 'no_answer' || Boolean(call.transcript?.length))
+}
+
+export function contactNumberLabel(call, job) {
+  return job?.mode === 'demo' ? '+91 XXXXX XXXXX' : call.phone
 }
 
 export function monitoredCall(job, selectedCallId) {
@@ -364,7 +369,7 @@ function ActiveCalls({ job, selectedCallId, onSelectCall, transcriptOpen, transc
         disabled={!hasTranscriptCard(call)} aria-controls={hasTranscriptCard(call) ? `${transcriptId}-${call.id}` : undefined}
         onClick={() => onSelectCall(call.id)}>
         <span className="location-icon"><Storefront size={18} /></span>
-        <span className="call-name"><strong>{call.name}</strong><small>{job.replay ? 'Recorded call' : call.phone}</small></span>
+        <span className="call-name"><strong>{call.name}</strong><small>{contactNumberLabel(call, job)}</small></span>
         <span className={`call-status status-${call.status}`}>
           {['calling', 'ringing'].includes(call.status) ? <PhoneCall size={13} aria-hidden="true" />
             : call.status === 'connected' && call.transcript?.length > 0 ? <Waveform size={13} aria-hidden="true" />
