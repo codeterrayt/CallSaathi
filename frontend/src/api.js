@@ -2,13 +2,63 @@ import { useEffect, useState } from 'react'
 
 const REQUEST_TIMEOUT = 12_000
 
+export async function assistantTurn(payload, onReply, signal) {
+  const response = await fetch('/api/assistant/turn', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20_000)]) : AbortSignal.timeout(20_000),
+  })
+  if (!response.ok || !response.body) throw new Error('I couldn’t complete that reply. Could you say it again?')
+  return readResultStream(response, (event) => {
+    if (event.reply !== undefined) onReply?.(event)
+  })
+}
+
+export async function businessLookup(params, onProgress) {
+  const query = new URLSearchParams(params)
+  query.set('progress', 'true')
+  const response = await fetch(`/api/businesses?${query}`, { signal: AbortSignal.timeout(30_000) })
+  if (!response.ok || !response.body) throw new Error('The business listings are unavailable.')
+  if (response.headers.get('content-type')?.includes('application/json')) return response.json()
+  return readResultStream(response, (event) => {
+    if (event.phase) onProgress(event.phase)
+  })
+}
+
+async function readResultStream(response, onUpdate) {
+  const stream = response.body.pipeThrough(new TextDecoderStream()).getReader()
+  let pending = ''
+  try {
+    while (true) {
+      const { done, value } = await stream.read()
+      if (done) break
+      pending += value
+      const records = pending.split('\n')
+      pending = records.pop()
+      for (const line of records) {
+        if (!line) continue
+        const event = JSON.parse(line)
+        if (event.error) throw new Error(event.error)
+        if (event.result) return event.result
+        onUpdate(event)
+      }
+    }
+  } finally {
+    await stream.cancel().catch(() => {})
+    stream.releaseLock()
+  }
+  throw new Error('The update ended before the result arrived.')
+}
+
 export async function api(path, options = {}) {
+  const { timeout = REQUEST_TIMEOUT, ...request } = options
   let response
   try {
     response = await fetch(`/api${path}`, {
-      ...options,
-      signal: options.signal || AbortSignal.timeout(REQUEST_TIMEOUT),
-      headers: { 'Content-Type': 'application/json', ...options.headers },
+      ...request,
+      signal: request.signal || AbortSignal.timeout(timeout),
+      headers: { 'Content-Type': 'application/json', ...request.headers },
     })
   } catch {
     throw new Error('The call service is unreachable. Check the backend and try again.')

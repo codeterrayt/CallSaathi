@@ -7,9 +7,11 @@ from decimal import Decimal
 import httpx
 from pydantic import ValidationError
 
+from .demo_replays import REPLAYS
+from .general import business_quote
 from .models import ReportedOffer, TerminalCallbackStatuses, TerminalCallStatuses, select_winner
 from .quote_extraction import extract_quote
-from .sarvam import SarvamAdapter
+from .sarvam import SarvamAdapter, direct_opening, opening_language
 from .store import Store, get_call, request_from
 from .transcripts import update_transcript
 
@@ -73,20 +75,18 @@ class Dispatcher:
     async def run_job(self, job_id: str) -> None:
         state = self.store.get(job_id)
         request = request_from(state)
-        if request.mode == "demo":
-            dispatch_tasks = [
-                self.demo_call(job_id, call["id"], index)
-                for index, call in enumerate(state["calls"])
-                if call["status"] not in TerminalCallStatuses
-            ]
-        else:
-            dispatch_tasks = [
-                self.live_call(job_id, call["id"], callback=False)
-                for call in state["calls"]
-                if call["status"] not in TerminalCallStatuses
-            ]
         async with asyncio.TaskGroup() as group:
-            for task in dispatch_tasks:
+            queued = [(index, call) for index, call in enumerate(state["calls"]) if call["status"] not in TerminalCallStatuses]
+            opening = None
+            if request.mode == "live" and self.sarvam and sum("deadline" not in call for _, call in queued) > 1:
+                opening = group.create_task(direct_opening(
+                    self.sarvam.client, request, opening_language(request, callback=False), callback=False,
+                ))
+            for index, call in queued:
+                task = (
+                    self.demo_call(job_id, call["id"], index) if request.mode == "demo" else
+                    self.live_call(job_id, call["id"], callback=False, opening=opening)
+                )
                 group.create_task(task)
 
         state = self.store.get(job_id)
@@ -122,6 +122,31 @@ class Dispatcher:
     async def extract_call_quote(self, job_id, call_id, job) -> None:
         state = self.store.get(job_id)
         call, _ = get_call(state, call_id)
+        if job.kind == "general":
+            quote = await business_quote(job, call.get("quote_transcript") or call["transcript"], self.sarvam.client)
+            state = self.store.get(job_id)
+            call, _ = get_call(state, call_id)
+            call.pop("quote_transcript", None)
+            call["quote_reviewed"] = True
+            call["offer"] = None
+            call.pop("vendor_quote", None)
+            if quote is None:
+                call["stock_result"] = "unverified"
+                call["summary"] = "The vendor conversation could not be reviewed."
+            else:
+                call["stock_result"] = quote.availability
+                call["summary"] = quote.summary
+                call["vendor_quote"] = quote.model_dump(include={"total_rupees", "fits_request", "price_scope"})
+                if quote.availability == "confirmed" and quote.fits_request and quote.total_rupees:
+                    try:
+                        offer = ReportedOffer(product_name=job.name, strength=job.strength, form=job.form,
+                                              quantity=1, price=quote.total_rupees, pickup_minutes=0)
+                    except ValidationError:
+                        pass
+                    else:
+                        call["offer"] = offer.to_snapshot(job, call)
+            self.store.save(state)
+            return
         review = await extract_quote(job, call.get("quote_transcript") or call["transcript"], self.sarvam.client)
         state = self.store.get(job_id)
         call, _ = get_call(state, call_id)
@@ -173,7 +198,17 @@ class Dispatcher:
             minutes, price = ((25, 125), (12, 158), (5, 60))[index]
             strength = request.strength if index < 2 else demo_other_strength(request.strength)
             exact = index < 2
-            turns = demo_turns(request, call["name"], strength, minutes, price, exact)
+            replay = REPLAYS.get(state.get("replay_id"))
+            if replay:
+                price, minutes = replay.total_rupees, replay.pickup_minutes
+                turns = replay.turns
+            elif request.kind == "general":
+                price = (8500, 6500, 11000)[index]
+                exact = index < 2
+                strength = request.strength if exact else "Different service"
+                turns = general_demo_turns(request, price, exact)
+            else:
+                turns = demo_turns(request, call["name"], strength, minutes, price, exact)
             for role, line in turns[len(call["transcript"]):]:
                 state = self.store.get(job_id)
                 call, _ = get_call(state, call_id)
@@ -182,7 +217,7 @@ class Dispatcher:
                 call["status"] = "connected"
                 call["transcript"].append({"role": role, "text": line})
                 self.store.save(state)
-                await asyncio.sleep(0.65 + index * 0.18)
+                await asyncio.sleep(0.46 if replay else 0.65 + index * 0.18)
             state = self.store.get(job_id)
             call, _ = get_call(state, call_id)
             if call["status"] in TerminalCallStatuses:
@@ -190,16 +225,20 @@ class Dispatcher:
             call["status"] = "completed"
             offer = ReportedOffer(
                 product_name=request.name, strength=strength, form=request.form,
-                quantity=request.quantity, price=price, pickup_minutes=minutes,
+                quantity=request.quantity, price=price, pickup_minutes=0 if request.kind == "general" else minutes,
             )
             call["offer"] = offer.to_snapshot(request, call)
-            if exact:
+            if replay:
+                call["summary"] = f"Recorded quote. {replay.quantity} {replay.product} {replay.strength} tablets, ₹{price} total, pickup in {minutes} minutes."
+            elif request.kind == "general":
+                call["summary"] = f"Sample vendor quote: ₹{price:,} total for the requested service." if exact else "This sample vendor is unavailable."
+            elif exact:
                 call["summary"] = f"Exact stock confirmed. ₹{price} total, ready in {minutes} minutes."
             else:
                 call["summary"] = f"Only {strength} was offered. Requested strength is {request.strength}."
             self.store.save(state)
 
-    async def live_call(self, job_id: str, call_id: str, *, callback: bool) -> None:
+    async def live_call(self, job_id: str, call_id: str, *, callback: bool, opening: asyncio.Task[str] | None = None) -> None:
         async with self.slots:
             state = self.store.get(job_id)
             job = request_from(state)
@@ -218,8 +257,16 @@ class Dispatcher:
 
             # A persisted deadline also marks an interrupted or submitted request. Never dial it again.
             if "deadline" not in call:
+                opener = await asyncio.shield(opening) if opening else await direct_opening(
+                    self.sarvam.client, job, opening_language(job, callback=callback), callback=callback,
+                )
+                state = self.store.get(job_id)
+                call, _ = get_call(state, call_id)
+                status = state["call_status"] if callback else call["status"]
+                if state.get("stop_requested") or status in (TerminalCallbackStatuses if callback else TerminalCallStatuses):
+                    return
                 call["deadline"] = time.time() + self.timeout
-                call["app_id"], call["app_version"] = self.sarvam.settings.app(callback)
+                call["app_id"], call["app_version"] = self.sarvam.settings.app(callback, job.kind)
                 if callback:
                     state["call_status"] = "calling"
                 else:
@@ -229,6 +276,7 @@ class Dispatcher:
                     async with asyncio.timeout(self.timeout):
                         attempt_id = await self.sarvam.dial(
                             phone, call_id, job, agent_variables(state, call, job, callback), callback=callback,
+                            opening=opener,
                         )
                 except httpx.HTTPStatusError as exc:
                     if 400 <= exc.response.status_code < 500 and exc.response.status_code not in {408, 429}:
@@ -286,12 +334,18 @@ class Dispatcher:
 
 
 def agent_variables(state, call, job, callback: bool) -> dict:
+    locality = job.locality
+    if job.region and job.region.casefold() not in locality.casefold():
+        locality = f"{locality}, {job.region}"
+    if job.kind == "general":
+        return {"call_id": call["id"], "business_name": call["name"], "service": job.name, "locality": locality,
+                "budget": "", "timing": "" if job.timing == "flexible" else job.timing, "requirements": job.requirements}
     variables = {
         "product_name": job.name,
         "strength": job.strength,
         "form": job.form,
         "quantity": job.quantity,
-        "locality": job.locality,
+        "locality": locality,
     }
     if not callback:
         return {**variables, "call_id": call["id"], "pharmacy_name": call["name"]}
@@ -316,9 +370,23 @@ def demo_other_strength(strength: str) -> str:
     return (strength[:number.start()] + format(alternate or 1, "f") + strength[number.end():])[:120]
 
 
+def general_demo_turns(job, price, exact):
+    if job.language == "hi-IN":
+        return [
+            ("agent", f"क्या आप {job.locality} में {job.timing} के लिए {job.name} कर सकते हैं? कुल कितने लगेंगे?"),
+            ("pharmacy", f"हाँ, कर सकते हैं। कुल ₹{price:,}।" if exact else "माफ़ कीजिए, उस समय हमारी बुकिंग है।"),
+            ("agent", "ठीक है, धन्यवाद।"),
+        ]
+    return [
+        ("agent", f"Are you available for {job.name} in {job.locality} {job.timing}? What would it cost all in?"),
+        ("pharmacy", f"Yes. We can do that for ₹{price:,} total." if exact else "Sorry, we're booked then."),
+        ("agent", "Got it. Thanks."),
+    ]
+
+
 def demo_turns(job, pharmacy: str, strength: str, minutes: int, price: int, exact: bool) -> list[tuple[str, str]]:
     if job.language == "hi-IN":
-        opening = f"नमस्ते, मैं CallSaathi से बोल रहा हूँ। क्या {pharmacy} में {job.name} {job.strength} ({job.form}) की {job.quantity} इकाइयाँ उपलब्ध हैं?"
+        opening = f"क्या {pharmacy} में {job.name} {job.strength} ({job.form}) की {job.quantity} इकाइयाँ उपलब्ध हैं?"
         if not exact:
             return [
                 ("agent", opening),
@@ -333,7 +401,7 @@ def demo_turns(job, pharmacy: str, strength: str, minutes: int, price: int, exac
             ("agent", "समय और कीमत बताने के लिए धन्यवाद।"),
         ]
     opening = (
-        f"Hi, this is CallSaathi. Does {pharmacy} have {job.quantity} units "
+        f"Does {pharmacy} have {job.quantity} units "
         f"of {job.name} {job.strength} ({job.form}) in stock?"
     )
     if not exact:

@@ -1,6 +1,5 @@
-import re
 import unicodedata
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
@@ -9,20 +8,44 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 Brief = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1500)]
 TerminalCallStatuses = frozenset({"completed", "no_answer", "failed", "timed_out", "cancelled"})
-TerminalCallbackStatuses = frozenset({"completed", "failed", "no_answer", "simulated", "cancelled", "skipped"})
+TerminalCallbackStatuses = frozenset({"completed", "failed", "no_answer", "simulated", "cancelled", "skipped", "not_requested"})
 
 
 def normalize_phone(value: str) -> str:
-    value = re.sub(r"[\s().-]", "", value.strip())
-    if re.fullmatch(r"[6-9][0-9]{9}", value):
-        value = "+91" + value
-    if not re.fullmatch(r"\+[1-9][0-9]{7,14}", value):
+    compact = "".join(char for char in value if not char.isspace() and char not in "().-")
+    digits = compact.removeprefix("+")
+    if not digits.isascii() or not digits.isdecimal() or digits.startswith("0"):
         raise ValueError("Use an international phone number such as +919876543210.")
-    return value
+    if compact.startswith("+") and 8 <= len(digits) <= 15:
+        return compact
+    if not compact.startswith("+") and len(digits) == 10 and digits[0] in "6789":
+        return "+91" + digits
+    raise ValueError("Use an international phone number such as +919876543210.")
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def india_today() -> date:
+    return datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+
+
+def scheduled_date(timing: str) -> date | None:
+    words = timing.split()
+    if not words:
+        return None
+    try:
+        return date.fromisoformat(words[0])
+    except ValueError:
+        pass
+    value = " ".join(words[:3]).replace(",", "")
+    for pattern in ("%d %B %Y", "%d %b %Y", "%B %d %Y", "%b %d %Y"):
+        try:
+            return datetime.strptime(value, pattern).date()
+        except ValueError:
+            continue
+    return None
 
 
 def normalized_text(value: str) -> str:
@@ -39,26 +62,45 @@ class ContactInput(BaseModel):
         return normalize_phone(value)
 
 
+class ChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    text: Brief
+    reconstructed: bool = False
+    phase: Literal["calls", "results"] | None = None
+
+
+ChatTurns = Annotated[list[ChatTurn], Field(max_length=200)]
+
+
 class JobInput(BaseModel):
+    kind: Literal["pharmacy", "general"] = "pharmacy"
     brief: Brief
     name: ShortText
     strength: ShortText
     form: ShortText
     quantity: int = Field(gt=0, le=100000)
     locality: ShortText
-    callback_phone: str
+    region: str = Field(default="", max_length=120)
+    callback_phone: str | None = None
+    budget: str = Field(default="", max_length=120)
+    timing: str = Field(default="", max_length=120)
+    calendar_date: date | None = None
+    requirements: str = Field(default="", max_length=450)
     language: Literal["en-IN", "hi-IN"]
     ranking: Literal["pickup", "price"] = "pickup"
     mode: Literal["demo", "live"]
     contacts: list[ContactInput] = Field(min_length=1, max_length=3)
+    conversation: ChatTurns = Field(default_factory=list)
 
     @field_validator("callback_phone")
     @classmethod
-    def validate_callback_phone(cls, value: str) -> str:
-        return normalize_phone(value)
+    def validate_callback_phone(cls, value: str | None) -> str | None:
+        return normalize_phone(value) if value else None
 
     @model_validator(mode="after")
     def validate_distinct_contacts(self):
+        if self.kind == "general" and not (self.budget.strip() and self.timing.strip()):
+            raise ValueError("Provide the business quote budget and timing.")
         if len({contact.phone for contact in self.contacts}) != len(self.contacts):
             raise ValueError("Choose pharmacies with distinct phone numbers.")
         return self

@@ -1,30 +1,43 @@
 import asyncio
+import hashlib
+import json
+import logging
 import math
 import os
 import re
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StringConstraints
-from starlette.background import BackgroundTask
 
+from .assistant_turn import NoticeRequest, TurnRequest, stream_turn, write_notice
+from .demo_replays import REPLAYS, replay_audio
 from .discovery import PharmacyDiscovery
 from .dispatch import Dispatcher
+from .general import Category, GeneralTurn, SpokenReply, business_details, speak_reply, translate_transcript
 from .intake import IntakeRequest, parse_intake
-from .models import ContactInput, JobInput, OfferInput, TerminalCallbackStatuses, TerminalCallStatuses, utc_now
+from .models import ChatTurns, ContactInput, JobInput, OfferInput, TerminalCallbackStatuses, TerminalCallStatuses, india_today, scheduled_date, utc_now
+from .recordings import RecordingCache, RecordingPending, download_wav, wav_duration, wav_response
 from .sarvam import SarvamAdapter, SarvamSettings
-from .store import Store, get_call, public_snapshot, request_from
+from .store import Store, conversation_job, get_call, public_snapshot, request_from
 from .transcripts import merge_final_transcript, normalize_transcript, update_transcript
+from .voice_intake import VoiceRequest, extract_voice_details
 
 
 CallId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
+logger = logging.getLogger("uvicorn.error")
 
 
-class ProgressInput(BaseModel):
+class CallEventInput(BaseModel):
     call_id: CallId
+
+
+class ProgressInput(CallEventInput):
     transcript: Any
 
 
@@ -62,12 +75,14 @@ async def lifespan(app: FastAPI):
             app.state.sarvam = settings
             app.state.http = client
             app.state.discovery = PharmacyDiscovery(client)
+            app.state.recordings = RecordingCache()
             for job_id in store.running_ids():
                 dispatcher.schedule(job_id)
             try:
                 yield
             finally:
                 await dispatcher.close()
+                await app.state.recordings.close()
     finally:
         store.db.close()
 
@@ -77,12 +92,81 @@ app = FastAPI(title="CallSaathi", lifespan=lifespan)
 
 @app.get("/api/config")
 async def config(request: Request):
-    return {"live_available": request.app.state.sarvam is not None}
+    settings = request.app.state.sarvam
+    return {
+        "live_available": settings is not None,
+        "general_live_available": bool(settings and settings.general_available),
+        "intake_available": bool(os.getenv("OPENAI_API_KEY")),
+        "speech_available": bool(os.getenv("SARVAM_API_KEY")),
+    }
 
 
 @app.post("/api/intake")
 async def intake(payload: IntakeRequest, request: Request):
     return await parse_intake(payload.brief, request.app.state.http)
+
+
+@app.post("/api/voice-intake")
+async def voice_intake(payload: VoiceRequest, request: Request):
+    try:
+        return await extract_voice_details(payload, request.app.state.http)
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+        raise HTTPException(503, "I couldn’t understand that turn. Please say it again.") from None
+
+
+@app.post("/api/assistant/turn")
+async def assistant_turn(payload: TurnRequest, request: Request):
+    if not os.getenv("OPENAI_API_KEY"):
+        raise HTTPException(503, "The live intake key isn't set.")
+
+    settings = request.app.state.sarvam
+    calling_status = "unavailable"
+    if settings:
+        calling_status = "pharmacy_and_general" if settings.general_available else "pharmacy_only"
+    state = request.app.state.store.get(payload.job_id) if payload.job_id else None
+    saved_search = None
+    if payload.saved_search_id:
+        featured_ids = {item.strip() for item in os.getenv("CALLSAATHI_FEATURED_JOBS", "").split(",")}
+        saved = request.app.state.store.get(payload.saved_search_id) if payload.saved_search_id in featured_ids else None
+        if not saved or saved["status"] != "completed":
+            raise HTTPException(404, "The saved calls are unavailable.")
+        snapshot = public_snapshot(saved)
+        if snapshot["kind"] != payload.mode_hint:
+            raise HTTPException(400, "The saved calls are for a different mode.")
+        details = saved["request"]
+        saved_search = {
+            "kind": snapshot["kind"], "subject": snapshot["request_details"]["name"],
+            "locality": snapshot["request_details"]["locality"], "count": len(snapshot["calls"]),
+        }
+        if snapshot["kind"] == "pharmacy":
+            saved_search.update(strength=details["strength"], quantity=details["quantity"], form=details["form"])
+
+    async def events():
+        try:
+            async for event in stream_turn(payload, request.app.state.http, calling_status=calling_status,
+                                           active_job=conversation_job(state) if state else None, saved_search=saved_search):
+                yield json.dumps(event) + "\n"
+        except (httpx.HTTPError, KeyError, ValueError, TypeError, IndexError) as error:
+            upstream_status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
+            logger.warning("Assistant turn failed: %s, upstream status %s", type(error).__name__, upstream_status)
+            yield json.dumps({"error": "I couldn’t complete that reply. Could you say it again?"}) + "\n"
+
+    return StreamingResponse(events(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/assistant/notice")
+async def assistant_notice(payload: NoticeRequest, request: Request):
+    if not os.getenv("OPENAI_API_KEY"):
+        raise HTTPException(503, "The live intake key isn't set.")
+    state = request.app.state.store.get(payload.job_id) if payload.job_id else None
+    if payload.job_id and not state:
+        raise HTTPException(404, "Job not found.")
+    if state:
+        payload.mode = state["request"].get("kind", "pharmacy")
+    try:
+        return await write_notice(payload, request.app.state.http, active_job=conversation_job(state) if state else None)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError):
+        raise HTTPException(503, "The voice reply is temporarily unavailable.") from None
 
 
 @app.get("/api/pharmacies")
@@ -92,6 +176,74 @@ async def pharmacies(request: Request, locality: Annotated[str, Query(min_length
             return await request.app.state.discovery.search(locality)
     except (httpx.HTTPError, ValueError, KeyError, TimeoutError):
         raise HTTPException(503, "Pharmacy listings are unavailable right now. Add a number manually to continue.") from None
+
+
+@app.post("/api/general/intake")
+async def general_intake(payload: GeneralTurn, request: Request):
+    try:
+        return await business_details(payload, request.app.state.http)
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+        raise HTTPException(503, "Could you say that again?") from None
+
+
+@app.get("/api/businesses")
+async def businesses(request: Request, locality: Annotated[str, Query(min_length=2, max_length=120)],
+                     service: Annotated[str, Query(min_length=2, max_length=120)], category: Category = "business",
+                     exclude_job: CallId | None = None, progress: bool = False):
+    if not os.getenv("OPENAI_API_KEY"):
+        raise HTTPException(503, "Business search needs an OpenAI key.")
+    previous = request.app.state.store.get(exclude_job) if exclude_job else None
+    if exclude_job and not previous:
+        raise HTTPException(404, "Previous job not found.")
+    excluded = [{key: call[key] for key in ("name", "phone")} for call in previous["calls"]] if previous else []
+    async def lookup(on_progress=None):
+        try:
+            async with asyncio.timeout(28):
+                return await request.app.state.discovery.search(locality, service, category, excluded=excluded, on_progress=on_progress)
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TimeoutError):
+            raise HTTPException(503, "The business listings are unavailable.") from None
+
+    if not progress:
+        return await lookup()
+
+    async def events():
+        updates = asyncio.Queue()
+
+        async def produce():
+            try:
+                data = await lookup(lambda phase: updates.put_nowait({"phase": phase}))
+                updates.put_nowait({"result": data})
+            except HTTPException as error:
+                updates.put_nowait({"error": error.detail})
+            finally:
+                updates.put_nowait(None)
+
+        task = asyncio.create_task(produce())
+        try:
+            while True:
+                event = await updates.get()
+                if event is None:
+                    await task
+                    break
+                yield json.dumps(event) + "\n"
+                if "result" in event or "error" in event:
+                    break
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    return StreamingResponse(events(), media_type="application/x-ndjson", headers={
+        "Cache-Control": "no-store", "X-Accel-Buffering": "no",
+    })
+
+
+@app.post("/api/speech")
+async def speech(payload: SpokenReply, request: Request):
+    try:
+        audio = await speak_reply(payload, request.app.state.http)
+        return {"audio": audio, "media_type": "audio/mpeg"}
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+        raise HTTPException(503, "Speech service unavailable.") from None
 
 
 @app.get("/api/contacts")
@@ -114,10 +266,17 @@ async def delete_contact(contact_id: str, request: Request):
 @app.post("/api/jobs", status_code=201)
 async def create_job(job: JobInput, request: Request):
     if job.mode == "live":
+        event_date = scheduled_date(job.timing) or job.calendar_date
+        if job.kind == "general" and event_date and event_date < india_today():
+            raise HTTPException(422, "The requested date has passed.")
         settings = request.app.state.sarvam
         if settings is None:
             raise HTTPException(503, "Live calling is not configured. Choose Demo to simulate calls.")
-        requested_numbers = {job.callback_phone, *(contact.phone for contact in job.contacts)}
+        if job.kind == "general" and not settings.general_available:
+            raise HTTPException(503, "Live vendor calling needs a committed General voice agent.")
+        requested_numbers = {contact.phone for contact in job.contacts}
+        if job.kind == "pharmacy" and job.callback_phone:
+            requested_numbers.add(job.callback_phone)
         if settings.allowlist and not requested_numbers <= settings.allowlist:
             raise HTTPException(403, "Every pharmacy and the callback number must be on the live allowlist.")
     state = request.app.state.store.create_job(job)
@@ -125,11 +284,63 @@ async def create_job(job: JobInput, request: Request):
     return public_snapshot(state)
 
 
+@app.get("/api/history/featured")
+async def featured_history(request: Request):
+    store = request.app.state.store
+    entries = []
+    for job_id in dict.fromkeys(os.getenv("CALLSAATHI_FEATURED_JOBS", "").split(",")):
+        state = store.get(job_id.strip())
+        if not state or state["status"] != "completed":
+            continue
+        job = public_snapshot(state)
+        winner = job["winner"]
+        entries.append({
+            "id": job["id"],
+            "kind": job["kind"],
+            "subject": f'{winner["name"]} · {job["request_details"]["name"]}' if winner else job["request_details"]["name"],
+            "locality": job["request_details"]["locality"],
+            "createdAt": job["created_at"],
+            "count": len(job["calls"]),
+        })
+    return entries
+
+
 @app.get("/api/jobs/{job_id}")
 async def job_snapshot(job_id: str, request: Request):
-    state = request.app.state.store.get(job_id)
+    store = request.app.state.store
+    state = store.get(job_id)
     if state is None:
         raise HTTPException(404, "Job not found.")
+    return {
+        **public_snapshot(state),
+        "conversation": store.conversation(job_id),
+        "reconstructed_conversation": state.get("reconstructed_conversation", []),
+    }
+
+
+@app.put("/api/jobs/{job_id}/conversation", status_code=204)
+async def save_job_conversation(job_id: CallId, conversation: ChatTurns, request: Request):
+    store = request.app.state.store
+    if not store.get(job_id):
+        raise HTTPException(404, "Job not found.")
+    with store.db:
+        store.write_conversation(job_id, [turn.model_dump(exclude_defaults=True) for turn in conversation])
+    return Response(status_code=204)
+
+
+@app.post("/api/demo/replays/{replay_id}", status_code=201)
+async def start_replay(replay_id: str, request: Request, language: Literal["en-IN", "hi-IN"] = "en-IN"):
+    replay = REPLAYS.get(replay_id)
+    if replay is None:
+        raise HTTPException(404, "Sample call not found.")
+    job = JobInput(
+        brief=f"Replay the {replay.name} stock check.",
+        name=replay.product, strength=replay.strength, form=replay.form, quantity=replay.quantity,
+        locality=replay.locality, callback_phone="+12025550104", language=language, ranking="price", mode="demo",
+        contacts=[ContactInput(name=replay.name, phone="+12025550101")],
+    )
+    state = request.app.state.store.create_job(job, replay_id=replay_id)
+    request.app.state.dispatcher.schedule(state["id"])
     return public_snapshot(state)
 
 
@@ -143,63 +354,76 @@ async def stop_job(job_id: str, request: Request):
 
 @app.get("/api/jobs/{job_id}/calls/{call_id}/recording")
 async def call_recording(job_id: CallId, call_id: CallId, request: Request):
+    byte_range = request.headers.get("range", "")
+    if byte_range and not re.fullmatch(r"bytes=(?:\d{1,16}-\d{0,16}|-\d{1,16})", byte_range):
+        raise HTTPException(416, "The requested audio range is invalid.")
+    audio = await load_call_recording(job_id, call_id, request)
+    if isinstance(audio, Path):
+        return FileResponse(audio, media_type="audio/wav", headers={"Cache-Control": "private, no-store"})
+    return wav_response(audio, byte_range)
+
+
+@app.get("/api/jobs/{job_id}/calls/{call_id}/recording/status")
+async def recording_status(job_id: CallId, call_id: CallId, request: Request):
+    try:
+        audio = await load_call_recording(job_id, call_id, request)
+    except RecordingPending:
+        return {"status": "processing"}
+    except HTTPException as error:
+        if error.status_code == 404:
+            return {"status": "unavailable"}
+        raise
+    return {"status": "ready", "duration_seconds": wav_duration(audio)}
+
+
+async def load_call_recording(job_id: str, call_id: str, request: Request) -> Path | bytes:
     state = request.app.state.store.get(job_id)
+    if state and state.get("replay_id"):
+        call, callback = get_call(state, call_id)
+        path = replay_audio(state["replay_id"])
+        if call and not callback and call["status"] == "completed" and path:
+            return path
+        raise HTTPException(404, "Recording unavailable for this replay.")
     call, _ = get_call(state, call_id) if state and state["request"]["mode"] == "live" else (None, False)
     if not call or not call.get("app_id") or not call.get("interaction_id"):
         raise HTTPException(404, "Recording unavailable for this call.")
     adapter = request.app.state.dispatcher.sarvam
     if not adapter:
         raise HTTPException(503, "Call recording service is unavailable.")
-    byte_range = request.headers.get("range", "")
-    if byte_range and not re.fullmatch(r"bytes=(?:\d{1,16}-\d{0,16}|-\d{1,16})", byte_range):
-        raise HTTPException(416, "The requested audio range is invalid.")
-    try:
-        upstream = await adapter.open_recording(call["app_id"], call["interaction_id"], byte_range)
-    except httpx.HTTPError:
-        raise HTTPException(502, "Could not reach the call recording service.") from None
-
-    status = upstream.status_code
-    headers = {
-        key: upstream.headers[key]
-        for key in ("accept-ranges", "content-range", "content-length")
-        if key in upstream.headers
-    }
-    headers["Cache-Control"] = "private, no-store"
-    if status == 416:
-        await upstream.aclose()
-        headers.pop("content-length", None)
-        return Response(status_code=416, headers=headers)
-    media_type = upstream.headers.get("content-type", "").split(";")[0].strip().lower()
-    if status not in {200, 206} or media_type not in {"audio/wav", "audio/wave", "audio/x-wav", "application/octet-stream"}:
-        await upstream.aclose()
-        if status == 404:
-            raise HTTPException(404, "Sarvam has not made this recording available yet.")
-        raise HTTPException(502, "The call recording service could not return audio.")
-    if byte_range and status == 200:
-        # Sarvam can return the whole WAV even when the browser sends Range.
-        content = bytearray()
-        try:
-            async for part in upstream.aiter_raw():
-                content.extend(part)
-                if len(content) > 64 * 1024 * 1024:
-                    raise HTTPException(502, "This recording is too large for range playback.")
-        except httpx.HTTPError:
-            raise HTTPException(502, "The recording stream was interrupted.") from None
-        finally:
-            await upstream.aclose()
-        total = len(content)
-        start, end = byte_range.removeprefix("bytes=").split("-")
-        first = int(start) if start else max(0, total - int(end))
-        last = min(int(end), total - 1) if start and end else total - 1
-        headers = {"Cache-Control": "private, no-store", "Accept-Ranges": "bytes"}
-        if first > last:
-            return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{total}"})
-        headers["Content-Range"] = f"bytes {first}-{last}/{total}"
-        return Response(bytes(content[first:last + 1]), status_code=206, media_type="audio/wav", headers=headers)
-    return StreamingResponse(
-        upstream.aiter_raw(), status_code=status, media_type="audio/wav", headers=headers,
-        background=BackgroundTask(upstream.aclose),
+    return await request.app.state.recordings.get(
+        call_id, lambda: download_wav(lambda: adapter.open_recording(call["app_id"], call["interaction_id"])),
     )
+
+
+@app.get("/api/jobs/{job_id}/calls/{call_id}/transcript/english")
+async def english_transcript(job_id: CallId, call_id: CallId, request: Request):
+    store = request.app.state.store
+    state = store.get(job_id)
+    call, _ = get_call(state, call_id) if state else (None, False)
+    if not call:
+        raise HTTPException(404, "Call not found.")
+    turns = call.get("transcript") or []
+    if not turns:
+        return {"turns": []}
+    source_hash = hashlib.sha256(json.dumps(turns, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    saved = store.english_transcript(call_id, source_hash)
+    if saved is not None:
+        return {"turns": saved}
+    if not os.getenv("OPENAI_API_KEY"):
+        raise HTTPException(503, "English translation needs an OpenAI API key.")
+    try:
+        batches = await asyncio.gather(*(
+            translate_transcript(turns[start:start + 12], request.app.state.http)
+            for start in range(0, len(turns), 12)
+        ))
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+        raise HTTPException(502, "The English transcript couldn’t be translated. Try again.") from None
+    translated = [turn for batch in batches for turn in batch]
+    latest = store.get(job_id)
+    latest_call, _ = get_call(latest, call_id)
+    if latest_call.get("transcript") == turns:
+        store.save_english_transcript(call_id, source_hash, translated)
+    return {"turns": translated}
 
 
 @app.websocket("/ws/jobs/{job_id}")
@@ -253,6 +477,16 @@ def active_supplier_call(store: Store, call_id: str) -> tuple[dict, dict]:
     if call["status"] not in {"calling", "connected"}:
         raise HTTPException(409, "This supplier call is no longer accepting updates.")
     return state, call
+
+
+@app.post("/api/sarvam/connected", dependencies=[Depends(require_tool_auth)])
+async def sarvam_connected(payload: CallEventInput, request: Request):
+    store = request.app.state.store
+    state, call = active_supplier_call(store, payload.call_id)
+    if call["status"] == "calling":
+        call["status"] = "connected"
+        store.save(state)
+    return {"accepted": True}
 
 
 @app.post("/api/sarvam/progress", dependencies=[Depends(require_tool_auth)])
@@ -327,3 +561,8 @@ async def sarvam_final(call_id: CallId, signature: str, result: FinalResult, req
             }[result.status]
     store.save(state)
     return {"accepted": True}
+
+
+static_dir = os.getenv("CALLSAATHI_STATIC_DIR")
+if static_dir:
+    app.mount("/", StaticFiles(directory=Path(static_dir), html=True), name="frontend")

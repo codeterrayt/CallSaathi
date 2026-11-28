@@ -1,0 +1,7 @@
+services:
+  callsaathi:
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      CALLSAATHI_LIVE_ENABLED: "0"
