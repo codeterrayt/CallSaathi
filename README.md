@@ -2,7 +2,13 @@
 
 CallSaathi is a voice-first prototype for checking medicine availability and local service quotes in India. Speak your request with Wispr Flow and answer any follow-up questions. CallSaathi finds listings, asks before dialing, and shows call progress, transcripts, and confirmed results. A pharmacy search can also deliver the result by phone.
 
-[**Watch the Round 2 demo on YouTube**](https://youtu.be/eII0fnSfVoU) to hear the pharmacy call, the callback, and the AC repair call.
+## Round 2 demo
+
+[![CallSaathi demo thumbnail showing the confirmed Om Sai Medical result](docs/images/callsaathi-youtube-thumbnail.png)](https://youtu.be/eII0fnSfVoU)
+
+[**Watch on YouTube**](https://youtu.be/eII0fnSfVoU) · [**Download the MP4**](https://github.com/codeterrayt/CallSaathi/releases/download/round-2-demo/CallSaathi-Round-2-Demo.mp4)
+
+Team Code Geass built CallSaathi for the **Healthcare** track. The video includes real recordings of the Om Sai Medical stock check, the result callback, and an AC repair call. Small businesses can use the same workflow to call suppliers, check stock, and compare quotes.
 
 ## Round 2 quick start
 
@@ -18,7 +24,7 @@ Open [CallSaathi on port 3000](http://localhost:3000). The main screen and both 
 2. Switch to **General** and click **Run sample** to see a sample chat and masked numbers for a local-service quote comparison.
 3. Open **History** to revisit the finished searches.
 
-The public demo uses synthetic transcripts, contacts, and quotes. The demo works without call audio.
+The keyless Docker samples use fictional contacts, transcripts, and quotes. They work without call audio.
 
 ## Screenshots
 
