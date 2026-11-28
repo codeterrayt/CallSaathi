@@ -1,22 +1,48 @@
 # CallSaathi
 
-CallSaathi calls selected pharmacies to check for an exact medicine, shows conversations as updates arrive, and calls the requester with the best confirmed option. The MVP uses FastAPI, SQLite, WebSockets, and React with Vite. All state stays in a local database.
+CallSaathi is a voice-first prototype for checking medicine availability and local service quotes in India. Speak your request with Wispr Flow and answer any follow-up questions. CallSaathi finds listings, asks before dialing, and shows call progress, transcripts, and confirmed results. A pharmacy search can also deliver the result by phone.
 
-## Run the demo
+## Round 2 quick start
 
-For Round 2 evaluation, start the app with Docker Compose. This setup runs in demo mode and does not load an environment file into the container.
+Install Docker with the Compose plugin, clone the repository, and run this command from the repository root.
 
 ```sh
 docker compose up --build
 ```
 
-Open `http://localhost:3000`, focus the dictation box, and dictate **run sample** with Wispr Flow. Pharmacy mode shows a synthetic stock-check transcript and sample quote. General mode has a simulated vendor quote. Browser voices read the results if available. The Docker demo places no calls.
+Open [CallSaathi on port 3000](http://localhost:3000). The main screen and both samples run without a `.env` file, API keys, or Wispr Flow. The Compose configuration disables outbound calls. [`.env.example`](.env.example) lists the settings for optional local integrations.
 
-To attach audio to the pharmacy sample in a private build, place a matching synthetic recording named `sai-medical.wav` in `data/replay-audio` (or `CALLSAATHI_REPLAY_AUDIO_DIR`). Say **play recording** after the sample completes. The transcript works without the WAV.
+1. In **Pharmacy** mode, click **Run sample**. Watch the simulated stock check progress and select the call to see its transcript. The completed result shows the sample price and pickup time.
+2. Switch to **General** and click **Run sample** to see a simulated local-service quote comparison.
+3. Open **History** to revisit the finished searches.
 
-### Run locally without Docker
+The public demo uses synthetic transcripts, contacts, and quotes. The demo works without call audio.
 
-From the project directory, install dependencies and run the backend with one worker.
+## Screenshots
+
+**Home**
+
+![CallSaathi’s pharmacy and general modes with the voice request box](docs/images/callsaathi-home.png)
+
+**Sample call**
+
+![The completed pharmacy sample showing call activity, a result, and the transcript](docs/images/callsaathi-sample.png)
+
+## Voice workflow
+
+In a configured local instance, install Wispr Flow and focus the request box. Hold **Ctrl + Win** on Windows with Flow's default shortcut, speak, then release. CallSaathi automatically sends the completed dictation. This uses Flow's standard text insertion and requires no Wispr API key.
+
+- **Pharmacy** — say “Find five Dolo 650 mg tablets near Andheri, Mumbai.” CallSaathi asks for any missing medicine or location details. Ask for a callback and provide your number if you want the result by phone.
+- **General** — say “Find AC repair near Thane. The AC stopped cooling. My budget and timing are flexible.” CallSaathi asks about any missing details it needs for a comparable quote.
+- Review the proposed businesses and say **start calls** when ready. Follow the activity in the call panel. You can also say **show transcript**, **stop calls**, or **new search**.
+
+The configured assistant can take follow-ups in English, Hindi, or Hinglish. It uses the recent conversation to interpret requests and confirmations. Its spoken replies use Sarvam Bulbul v4 Flash with browser speech available as a fallback.
+
+[Wispr Flow setup](https://docs.wisprflow.ai/articles/3152211871)
+
+## Local development
+
+Use Python 3.11+, uv, and Node.js 24. Start the backend from the repository root.
 
 ```powershell
 uv sync
@@ -31,25 +57,29 @@ npm.cmd ci
 npm.cmd run dev
 ```
 
-Open `http://localhost:5173`, focus the dictation box, and say **run sample** using Wispr Flow. For a live search, dictate the medicine and any details you already know. CallSaathi asks for missing details and shows up to three pharmacy numbers. You can supply your own pharmacy numbers by voice. Say **start calls** once the plan is ready. Keep the Python process running for calls to continue when you close the browser tab. Reopen the app in the same browser to restore the most recent search.
+Open [the Vite development server](http://localhost:5173). On macOS and Linux, use `npm` in place of `npm.cmd`. The React frontend opens a WebSocket to the FastAPI backend for activity updates. Jobs are stored in SQLite, with recent workspace state also stored in the browser.
 
-Results appear on screen. Ask for a callback and give your number if you also want the result by phone.
+Run backend tests and build the frontend from the repository root.
 
-Wispr Flow inserts the dictated text into the page, including on the local HTTP demo. English is the default reply and callback language. Say **switch to Hindi** to change the preferred language. The intake uses GPT‑5 Nano to route between Pharmacy and General and stream a short follow-up. Sarvam Bulbul v4 Flash reads the finished reply, with a browser-voice fallback. Say **show transcript**, **hide calls**, **stop calls**, or **new search** as needed. General mode uses OpenAI web search and checks that the cited source publishes the number and describes a relevant business before offering to call. This uses the existing `OPENAI_API_KEY` and incurs OpenAI web search charges. Pharmacy lookup uses OpenStreetMap by default or Google Places with `GOOGLE_PLACES_API_KEY`.
+```powershell
+uv run python -m unittest discover -q
+npm.cmd --prefix frontend run build
+```
 
-History opens prior searches in the same workspace, including their chat, call transcript and recording when available. Set `CALLSAATHI_FEATURED_JOBS` to the comma-separated IDs of completed calls you want to show to everyone who can open this app instance. Older searches can recover chat from the browser where it was saved.
+### Optional local configuration
 
-Set `SERPAPI_API_KEY` to look up local business listings and their published phone numbers on Google Maps. General searches check listing relevance before offering to call. The existing discovery providers handle nationwide searches and serve as fallbacks.
+Copy `.env.example` to a local `.env` and start the backend with `uv run --env-file .env uvicorn backend.main:app --host 127.0.0.1 --port 8000`. Keep credentials, databases, and recordings outside the public repository.
 
-GPT‑5 Nano interprets each spoken turn using the recent conversation and app state. It chooses the reply language, understands confirmations in English, Hindi, or Hinglish, and writes follow-ups and spoken updates from actual app events. When a call offer is pending, a clear confirmation starts that plan. The default web voice is Ritu’s warm Hindi support voice, `ritu_hi_customer_warm`. Set `SARVAM_TTS_SPEAKER` to a Bulbul v4 Flash persona ID to choose another voice. The keyless demo opens through the Run sample button.
+| Feature | Configuration |
+| --- | --- |
+| Spoken intake and follow-ups | `OPENAI_API_KEY` enables GPT‑5 Nano for intent recognition, clarification, and results. |
+| Spoken assistant replies | `SARVAM_API_KEY` enables Sarvam TTS. `SARVAM_TTS_SPEAKER` optionally selects a voice. |
+| Business discovery | `SERPAPI_API_KEY` enables Google Maps listings through SerpAPI. OpenAI web search can provide additional results. |
+| Pharmacy discovery | OpenStreetMap is the default. `GOOGLE_PLACES_API_KEY` enables Google Places. |
+| Phone calls and callbacks | Configure Sarvam Voice Agents using the steps below. |
+| Saved calls in a controlled rehearsal | Set `CALLSAATHI_FEATURED_JOBS` to completed job IDs from the local database. The small dot beside **History** enables a spoken intake and replays the matching saved calls after confirmation. Featured calls are accessible to anyone who can open that app instance. |
 
-Select **General** or say **general mode** to compare quotes for a local service. Give the area, budget, and timing by voice. If the directory has no matches, dictate the business numbers. Say **run sample** for the full simulated vendor-quote flow.
-
-## Use Wispr Flow
-
-On Windows, focus the request field and hold **Ctrl + Win** in the installed Wispr Flow app's default configuration. Speak, then release. CallSaathi receives each completed dictation automatically. This uses Flow's normal text insertion and needs no Wispr API key.
-
-[Wispr setup](https://docs.wisprflow.ai/articles/3152211871) · [Hackathon offer](https://hackos.scaler.com/wispr/)
+For a private build with synthetic sample audio, place `sai-medical.wav` in `data/replay-audio` or your configured `CALLSAATHI_REPLAY_AUDIO_DIR`. The public repository contains no recordings.
 
 ## Configure live Sarvam calls
 
