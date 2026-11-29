@@ -4,7 +4,7 @@ CallSaathi is a voice-first prototype for checking medicine availability and loc
 
 ## Round 2 demo
 
-[![CallSaathi demo thumbnail showing the confirmed Om Sai Medical result](docs/images/callsaathi-youtube-thumbnail.png)](https://youtu.be/eII0fnSfVoU)
+https://github.com/user-attachments/assets/e703787c-1a29-4477-ad00-ac11abb63943
 
 [**Watch on YouTube**](https://youtu.be/eII0fnSfVoU) · [**Download the MP4**](https://github.com/codeterrayt/CallSaathi/releases/download/round-2-demo/CallSaathi-Round-2-Demo.mp4)
 
