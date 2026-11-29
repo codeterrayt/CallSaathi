@@ -6,7 +6,7 @@ CallSaathi is a voice-first prototype for checking medicine availability and loc
 
 https://github.com/user-attachments/assets/e703787c-1a29-4477-ad00-ac11abb63943
 
-[**Watch on YouTube**](https://youtu.be/eII0fnSfVoU) · [**Download the MP4**](https://github.com/codeterrayt/CallSaathi/releases/download/round-2-demo/CallSaathi-Round-2-Demo.mp4)
+[**Watch on YouTube**](https://youtu.be/eII0fnSfVoU) · [**Download the MP4**](https://github.com/codeterrayt/CallSaathi/releases/download/round-2-submission/CallSaathi-Round-2-Demo.mp4)
 
 Team Code Geass built CallSaathi for the **Healthcare** track. The video includes real recordings of the Om Sai Medical stock check, the result callback, and an AC repair call. Small businesses can use the same workflow to call suppliers, check stock, and compare quotes.
 
