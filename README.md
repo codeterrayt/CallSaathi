@@ -18,13 +18,7 @@ Install Docker with the Compose plugin, clone the repository, and run this comma
 docker compose up --build
 ```
 
-Open [CallSaathi on port 3000](http://localhost:3000). The main screen and both samples run without a `.env` file, API keys, or Wispr Flow. The Compose configuration disables outbound calls. [`.env.example`](.env.example) lists the settings for optional local integrations.
-
-1. In **Pharmacy** mode, click **Run sample**. The sample chat and three masked numbers appear alongside the stock check. Open the answered call to see its transcript, price, and pickup time.
-2. Switch to **General** and click **Run sample** to see a sample chat and masked numbers for a local-service quote comparison.
-3. Open **History** to revisit the finished searches.
-
-The keyless Docker samples use fictional contacts, transcripts, and quotes. They work without call audio.
+Open [CallSaathi on port 3000](http://localhost:3000). The main screen opens without a `.env` file, API keys, or Wispr Flow. Select **API keys not set** to see the setup checklist and watch the demo. The default Compose configuration disables outbound calls. Follow [Optional local configuration](#optional-local-configuration) to enable features using [`.env.example`](.env.example).
 
 ## Screenshots
 

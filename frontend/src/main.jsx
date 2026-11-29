@@ -6,6 +6,7 @@ import '@fontsource-variable/space-grotesk'
 import { api, assistantTurn, businessLookup, useJobStream } from './api.js'
 import { CallMonitor, CallTranscripts, contactNumberLabel, hasTranscriptCard, monitoredCall } from './monitor.jsx'
 import { archiveConversation, History, rememberJob, savedConversation } from './history.jsx'
+import { KeySetup } from './key-setup.jsx'
 import { ModeHero } from './mode-hero.jsx'
 import { replaySearch } from './replay.js'
 import './styles.css'
@@ -62,7 +63,7 @@ function SearchProgress({ lookup, language }) {
   </div>
 }
 
-function VoiceBox({ busy, searching, draft, setDraft, onSend, inputRef, kind }) {
+function VoiceBox({ busy, disabled, searching, draft, setDraft, onSend, inputRef, kind }) {
   const [edited, setEdited] = useState(false)
   const [composing, setComposing] = useState(false)
   const sendRef = useRef(onSend)
@@ -70,7 +71,7 @@ function VoiceBox({ busy, searching, draft, setDraft, onSend, inputRef, kind }) 
 
   useEffect(() => {
     const text = draft.trim()
-    if (!text || !edited || busy || composing) return
+    if (!text || !edited || busy || disabled || composing) return
     // Flow inserts a completed dictation into the focused field. The short delay lets the user correct it before dispatch.
     const timer = setTimeout(() => {
       setDraft('')
@@ -78,12 +79,12 @@ function VoiceBox({ busy, searching, draft, setDraft, onSend, inputRef, kind }) 
       sendRef.current(text)
     }, 800)
     return () => clearTimeout(timer)
-  }, [draft, edited, busy, composing, setDraft])
+  }, [draft, edited, busy, disabled, composing, setDraft])
 
-  return <div className="dictation-box">
+  return <div className={`dictation-box${disabled ? ' dictation-unavailable' : ''}`}>
     <Microphone size={21} weight="bold" aria-hidden="true" />
-    <textarea ref={inputRef} aria-label="Dictate your request" aria-describedby="wispr-note" autoFocus rows={2}
-      maxLength={1500} placeholder={kind === 'general' ? 'What are you looking for?' : 'What medicine do you need?'} value={draft}
+    <textarea ref={inputRef} aria-label="Dictate your request" aria-describedby="wispr-note" autoFocus rows={2} disabled={disabled}
+      maxLength={1500} placeholder={disabled ? 'Live requests unavailable' : kind === 'general' ? 'What are you looking for?' : 'What medicine do you need?'} value={draft}
       onChange={(event) => { setEdited(true); setDraft(event.target.value) }}
       onKeyDown={(event) => {
         if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || edited || busy || !draft.trim()) return
@@ -190,6 +191,7 @@ function App() {
   const showPanel = Boolean(archiveJob || !replayMode && job && panelOpen)
   const showTranscripts = showPanel && Boolean((displayedArchive || job)?.calls.some(hasTranscriptCard))
   const displayedKind = replayMode || archiveJob?.kind || kind
+  const intakeKeyMissing = live !== null && !intakeReady
 
   useEffect(() => () => {
     shortcutRequest.current?.abort()
@@ -889,7 +891,9 @@ function App() {
   async function accept(utterance) {
     if (inFlight.current) return
     if (!intakeReady) {
-      setLiveError('Live conversation is unavailable. Use Run sample to try the demo.')
+      setLiveError(intakeKeyMissing
+        ? 'OpenAI API key not set. Open API key setup below.'
+        : 'Live conversation is unavailable. Check that the backend is running.')
       return
     }
     inFlight.current = true
@@ -996,8 +1000,9 @@ function App() {
           disabled={busy || job?.status === 'running' || archiveJob?.status === 'running'}>
           <Plus size={17} weight="bold" />
         </button>}
-        <button type="button" className="replay-shortcut" aria-label="Use saved calls" title="Use saved calls"
-          aria-pressed={Boolean(replayMode)} onClick={toggleReplayShortcut}>
+        <button type="button" className="replay-shortcut" aria-label="Use saved calls"
+          title={intakeKeyMissing ? 'OpenAI API key not set' : 'Use saved calls'}
+          disabled={intakeKeyMissing} aria-pressed={Boolean(replayMode)} onClick={toggleReplayShortcut}>
           <span className="state-dot" aria-hidden="true" />
         </button>
       </div>
@@ -1019,16 +1024,17 @@ function App() {
           {item.source_url && <a href={item.source_url} target="_blank" rel="noreferrer" aria-label={`Source for ${item.name}`}>Source</a>}
         </li>)}
       </ul>}
-      <VoiceBox key={replayMode || archiveJob?.id || kind} busy={busy || shortcutLoading} searching={!replayMode && !archiveJob && Boolean(lookup)}
+      <VoiceBox key={replayMode || archiveJob?.id || kind} busy={busy || shortcutLoading} disabled={intakeKeyMissing}
+        searching={!replayMode && !archiveJob && Boolean(lookup)}
         draft={replayMode || archiveJob ? archiveDraft : draft} setDraft={replayMode || archiveJob ? setArchiveDraft : setDraft}
         onSend={continueConversation} inputRef={inputRef} kind={displayedKind} />
-      <p id="wispr-note" className="dictation-help">Dictate with <strong>Wispr Flow</strong>. Hold <kbd>Ctrl</kbd> + <kbd>Win</kbd> on Windows, speak, then release. Your words send automatically.</p>
-      {!archiveJob && !replayMode && <>
-        {!turns.length && <p className="dictation-example">
-          {!busy && !intakeReady ? 'Demo mode.' : kind === 'general' ? 'Try “I need birthday decorations in Pune”.' : 'Try “Find 10 Dolo 650 mg tablets near Pune”.'}
-          {' '}<button className="sample-button" type="button" disabled={busy || job?.status === 'running'} onClick={clickSample}>Run sample</button>
-        </p>}
-      </>}
+      {intakeKeyMissing ? <KeySetup /> : <p id="wispr-note" className="dictation-help">
+        Dictate with <strong>Wispr Flow</strong>. Hold <kbd>Ctrl</kbd> + <kbd>Win</kbd> on Windows, speak, then release. Your words send automatically.
+      </p>}
+      {intakeReady && !archiveJob && !replayMode && !turns.length && <p className="dictation-example">
+        {kind === 'general' ? 'Try “I need birthday decorations in Pune”.' : 'Try “Find 10 Dolo 650 mg tablets near Pune”.'}
+        {' '}<button className="sample-button" type="button" disabled={busy || job?.status === 'running'} onClick={clickSample}>Run sample</button>
+      </p>}
     </main>
     {(job || archiveJob) && <aside className="call-artifact" inert={!showPanel} aria-hidden={!showPanel} aria-label="Call activity">
       {job && <div className="call-artifact-content" hidden={Boolean(archiveJob)}>
